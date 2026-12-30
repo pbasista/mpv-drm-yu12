@@ -170,6 +170,7 @@ static bool cache_valid(struct mp_sws_context *ctx)
     return mp_image_params_static_equal(&ctx->src, &old->src) &&
            mp_image_params_static_equal(&ctx->dst, &old->dst) &&
            ctx->flags == old->flags &&
+           ctx->use_dst_csp == old->use_dst_csp &&
            ctx->allow_zimg == old->allow_zimg &&
            ctx->force_scaler == old->force_scaler &&
            (!ctx->opts_cache || !m_config_cache_update(ctx->opts_cache));
@@ -237,6 +238,9 @@ int mp_sws_reinit(struct mp_sws_context *ctx)
     if (cache_valid(ctx))
         return 0;
 
+    // The old scaler is freed below. Don't reuse its cache key on failure.
+    ctx->force_reload = true;
+
     if (ctx->opts_cache)
         mp_sws_update_from_cmdline(ctx);
 
@@ -291,7 +295,9 @@ int mp_sws_reinit(struct mp_sws_context *ctx)
     int s_csp = pl_csp_to_sws_colorspace(src.repr.sys);
     int s_range = src.repr.levels == PL_COLOR_LEVELS_FULL;
 
-    int d_csp = pl_csp_to_sws_colorspace(src.repr.sys);
+    // Configure both ends before swscale chooses its conversion path.
+    int d_csp = ctx->use_dst_csp ? pl_csp_to_sws_colorspace(dst.repr.sys)
+                                 : s_csp;
     int d_range = dst.repr.levels == PL_COLOR_LEVELS_FULL;
 
     av_opt_set_int(ctx->sws, "sws_flags", ctx->flags, 0);
@@ -326,6 +332,8 @@ int mp_sws_reinit(struct mp_sws_context *ctx)
                                  sws_getCoefficients(d_csp), d_range,
                                  0, 1 << 16, 1 << 16);
     ctx->supports_csp = r >= 0;
+    if (r < 0 && ctx->use_dst_csp)
+        return r;
 
     if (sws_init_context(ctx->sws, ctx->src_filter, ctx->dst_filter) < 0)
         return -1;
@@ -415,8 +423,9 @@ int mp_sws_scale(struct mp_sws_context *ctx, struct mp_image *dst,
     if (a_src != src)
         mp_image_copy(a_src, src);
 
-    sws_scale(ctx->sws, (const uint8_t *const *) a_src->planes, a_src->stride,
-              0, a_src->h, a_dst->planes, a_dst->stride);
+    if (sws_scale(ctx->sws, (const uint8_t *const *) a_src->planes, a_src->stride,
+                  0, a_src->h, a_dst->planes, a_dst->stride) < 0)
+        return -1;
 
     if (a_dst != dst)
         mp_image_copy(dst, a_dst);

@@ -168,6 +168,10 @@ struct osd_state *osd_create(struct mpv_global *global)
         .stats = stats_ctx_create(osd, global, "osd"),
     };
     mp_mutex_init(&osd->lock);
+    atomic_init(&osd->redraw_generation, 0);
+    atomic_init(&osd->render_subs_in_filter, false);
+    atomic_init(&osd->has_subs, false);
+    atomic_init(&osd->want_redraw_notification, false);
     osd->opts = osd->opts_cache->opts;
 
     for (int n = 0; n < MAX_OSD_PARTS; n++) {
@@ -208,7 +212,7 @@ void osd_set_text(struct osd_state *osd, const char *text)
         talloc_free(osd_obj->text);
         osd_obj->text = talloc_strdup(osd_obj, text);
         osd_obj->osd_changed = true;
-        osd->want_redraw_notification = true;
+        osd_notify_redraw(osd);
     }
     mp_mutex_unlock(&osd->lock);
 }
@@ -220,30 +224,31 @@ void osd_set_sub(struct osd_state *osd, int index, struct dec_sub *dec_sub)
         struct osd_object *obj = osd->objs[OSDTYPE_SUB + index];
         obj->sub = dec_sub;
         obj->vo_change_id += 1;
+        atomic_store_explicit(&osd->has_subs,
+            osd->objs[OSDTYPE_SUB]->sub || osd->objs[OSDTYPE_SUB2]->sub,
+            memory_order_relaxed);
     }
-    osd->want_redraw_notification = true;
+    osd_notify_redraw(osd);
     mp_mutex_unlock(&osd->lock);
 }
 
 bool osd_get_render_subs_in_filter(struct osd_state *osd)
 {
-    mp_mutex_lock(&osd->lock);
-    bool r = osd->render_subs_in_filter;
-    mp_mutex_unlock(&osd->lock);
-    return r;
+    // The filter chain asks once per frame, even without subtitles. Never
+    // wait for a UI worker rasterizing an unrelated external ASS overlay.
+    return atomic_load(&osd->render_subs_in_filter);
 }
 
 void osd_set_render_subs_in_filter(struct osd_state *osd, bool s)
 {
     mp_mutex_lock(&osd->lock);
-    if (osd->render_subs_in_filter != s) {
-        osd->render_subs_in_filter = s;
-
+    if (atomic_load(&osd->render_subs_in_filter) != s) {
         int change_id = 0;
         for (int n = 0; n < MAX_OSD_PARTS; n++)
             change_id = MPMAX(change_id, osd->objs[n]->vo_change_id);
         for (int n = 0; n < MAX_OSD_PARTS; n++)
             osd->objs[n]->vo_change_id = change_id + 1;
+        atomic_store(&osd->render_subs_in_filter, s);
     }
     mp_mutex_unlock(&osd->lock);
 }
@@ -271,7 +276,7 @@ void osd_set_progbar(struct osd_state *osd, struct osd_progbar_state *s)
                sizeof(osd_obj->progbar_state.stops[0]) * s->num_stops);
     }
     osd_obj->osd_changed = true;
-    osd->want_redraw_notification = true;
+    osd_notify_redraw(osd);
     mp_mutex_unlock(&osd->lock);
 }
 
@@ -282,7 +287,7 @@ void osd_set_bitmaps(struct osd_state *osd, int type, struct sub_bitmaps *imgs)
     talloc_free(obj->image_overlay);
     obj->image_overlay = sub_bitmaps_copy(NULL, imgs);
     obj->vo_change_id += 1;
-    osd->want_redraw_notification = true;
+    osd_notify_redraw(osd);
     mp_mutex_unlock(&osd->lock);
 }
 
@@ -386,7 +391,7 @@ struct sub_bitmap_list *osd_render(struct osd_state *osd, struct mp_osd_res res,
         struct osd_object *obj = osd->objs[n];
 
         // Object is drawn into the video frame itself; don't draw twice
-        if (osd->render_subs_in_filter && obj->is_sub &&
+        if (obj->is_sub && atomic_load(&osd->render_subs_in_filter) &&
             !(draw_flags & OSD_DRAW_SUB_FILTER))
             continue;
         if ((draw_flags & OSD_DRAW_SUB_ONLY) && !obj->is_sub)
@@ -508,19 +513,23 @@ void osd_changed(struct osd_state *osd)
 {
     mp_mutex_lock(&osd->lock);
     osd->objs[OSDTYPE_OSD]->osd_changed = true;
-    osd->want_redraw_notification = true;
+    osd_notify_redraw(osd);
     // Done here for a lack of a better place.
     m_config_cache_update(osd->opts_cache);
     mp_mutex_unlock(&osd->lock);
 }
 
+bool osd_get_ui_generation(struct osd_state *osd, uint64_t *generation)
+{
+    if (atomic_load_explicit(&osd->has_subs, memory_order_relaxed))
+        return false;
+    *generation = atomic_load_explicit(&osd->redraw_generation, memory_order_relaxed);
+    return true;
+}
+
 bool osd_query_and_reset_want_redraw(struct osd_state *osd)
 {
-    mp_mutex_lock(&osd->lock);
-    bool r = osd->want_redraw_notification;
-    osd->want_redraw_notification = false;
-    mp_mutex_unlock(&osd->lock);
-    return r;
+    return atomic_exchange(&osd->want_redraw_notification, false);
 }
 
 struct mp_osd_res osd_get_vo_res(struct osd_state *osd)

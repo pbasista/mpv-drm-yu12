@@ -588,7 +588,7 @@ void osd_set_external(struct osd_state *osd, struct osd_external_ass *ov)
     if (!ov->format) {
         if (!entry->ov.hidden) {
             obj->changed = true;
-            osd->want_redraw_notification = true;
+            osd_notify_redraw(osd);
         }
         destroy_external(entry);
         MP_TARRAY_REMOVE_AT(obj->externals, obj->num_externals, index);
@@ -597,7 +597,7 @@ void osd_set_external(struct osd_state *osd, struct osd_external_ass *ov)
 
     if (!entry->ov.hidden || !ov->hidden) {
         obj->changed = true;
-        osd->want_redraw_notification = true;
+        osd_notify_redraw(osd);
     }
 
     entry->ov.format = ov->format;
@@ -654,7 +654,7 @@ void osd_set_external_remove_owner(struct osd_state *osd, void *owner)
             destroy_external(e);
             MP_TARRAY_REMOVE_AT(obj->externals, obj->num_externals, n);
             obj->changed = true;
-            osd->want_redraw_notification = true;
+            osd_notify_redraw(osd);
         }
     }
     mp_mutex_unlock(&osd->lock);
@@ -687,6 +687,13 @@ static void append_ass(struct ass_state *ass, struct mp_osd_res *res,
 struct sub_bitmaps *osd_object_get_bitmaps(struct osd_state *osd,
                                            struct osd_object *obj, int format)
 {
+    struct sub_bitmaps out_imgs;
+    // External OSD ASS is always rendered at time zero. Only its inputs,
+    // rendering resolution, or bitmap format can invalidate this atlas.
+    if (obj->type == OSDTYPE_EXTERNAL && !obj->osd_changed && !obj->changed &&
+        mp_sub_packer_get_cached_ass(obj->sub_packer, format, &out_imgs))
+        return sub_bitmaps_copy(&obj->copy_cache, &out_imgs);
+
     if (obj->type == OSDTYPE_OSD) {
         if (obj->osd_changed) {
             update_osd(osd, obj);
@@ -712,11 +719,11 @@ struct sub_bitmaps *osd_object_get_bitmaps(struct osd_state *osd,
         }
     }
 
-done:;
-    struct sub_bitmaps out_imgs = {0};
+done:
     mp_sub_packer_pack_ass(obj->sub_packer, obj->ass_imgs, obj->num_externals + 1,
                        obj->changed, false, format, &out_imgs);
 
+    obj->osd_changed = false;
     obj->changed = false;
 
     return sub_bitmaps_copy(&obj->copy_cache, &out_imgs);

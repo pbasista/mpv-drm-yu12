@@ -1,0 +1,14 @@
+mpv-drm-yu12: mpv with planar YUV420 DRM/KMS scanout
+
+Upstream: https://github.com/mpv-player/mpv/tree/26d96d4092fd89037b14eb8cf6d873bda23e0a05
+The source tree retains mpv's Copyright, LICENSE.GPL, LICENSE.LGPL,
+and the individual source file notices; upstream licensing is unchanged.
+
+The changes to mpv are adapted from pbasista's patch at commit
+303aaca2a9eed6564e835cd0d1a4e28149d54067 (2026-12-30), originally licensed
+under the EUPL, version 1.2 (LICENSE.EUPL-1.2).
+The patched mpv is distributed under the GNU GPL, version 3
+(LICENSE.GPL-3.0), a compatible license under section 5 of the EUPL.
+
+The full source archive published with each binary release contains the
+modified mpv sources, this notice, the license texts and the package recipe.

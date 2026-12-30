@@ -100,7 +100,8 @@ const struct m_sub_options drm_conf = {
             {"xbgr8888",    DRM_OPTS_FORMAT_XBGR8888},
             {"xbgr2101010", DRM_OPTS_FORMAT_XBGR2101010},
             {"rgb565",      DRM_OPTS_FORMAT_RGB565},
-            {"yuyv",        DRM_OPTS_FORMAT_YUYV})},
+            {"yuyv",        DRM_OPTS_FORMAT_YUYV},
+            {"yu12",        DRM_OPTS_FORMAT_YU12})},
         {"drm-draw-surface-size", OPT_SIZE_BOX(draw_surface_size)},
         {"drm-vrr-enabled", OPT_CHOICE(vrr_enabled,
             {"no", 0}, {"yes", 1}, {"auto", -1})},
@@ -194,7 +195,14 @@ static void acquire_vt(void *data)
 {
     struct vo_drm_state *drm = data;
     MP_VERBOSE(drm, "Acquiring VT\n");
-    vo_drm_acquire_crtc(drm);
+    if (vo_drm_acquire_crtc(drm)) {
+        drm->flip_time_ns = 0;
+        if (drm->prepare_vt_acquire || drm->osd_planes[0]) {
+            drm->osd_plane_recheck = drm->osd_planes[0] != NULL;
+            drm->redraw = true;
+            vo_redraw(drm->vo);
+        }
+    }
 }
 
 static void vt_switcher_acquire(struct vt_switcher *s,
@@ -324,6 +332,9 @@ bool vo_drm_acquire_crtc(struct vo_drm_state *drm)
                 mp_strerror(errno));
     }
 
+    if (drm->prepare_vt_acquire)
+        drm->prepare_vt_acquire(drm);
+
     struct drm_atomic_context *atomic_ctx = drm->atomic_context;
 
     if (!drm_atomic_save_old_state(atomic_ctx))
@@ -374,8 +385,8 @@ bool vo_drm_acquire_crtc(struct vo_drm_state *drm)
 
     drm_object_set_property(request, atomic_ctx->draw_plane, "FB_ID",   drm->fb->id);
     drm_object_set_property(request, atomic_ctx->draw_plane, "CRTC_ID", drm->crtc_id);
-    drm_object_set_property(request, atomic_ctx->draw_plane, "SRC_X",   0);
-    drm_object_set_property(request, atomic_ctx->draw_plane, "SRC_Y",   0);
+    drm_object_set_property(request, atomic_ctx->draw_plane, "SRC_X",   drm->src_x);
+    drm_object_set_property(request, atomic_ctx->draw_plane, "SRC_Y",   drm->src_y);
     drm_object_set_property(request, atomic_ctx->draw_plane, "SRC_W",   drm->width << 16);
     drm_object_set_property(request, atomic_ctx->draw_plane, "SRC_H",   drm->height << 16);
     drm_object_set_property(request, atomic_ctx->draw_plane, "CRTC_X",  0);
@@ -402,9 +413,11 @@ void vo_drm_release_crtc(struct vo_drm_state *drm)
 {
     if (!drm->active)
         return;
+    if (drm->revoke_scanout)
+        drm->revoke_scanout(drm);
     drm->active = false;
 
-    if (!drm->atomic_context->old_state.saved)
+    if (!drm->atomic_context->old_state.saved && !drm->osd_plane_mask)
         return;
 
     bool success = true;
@@ -415,16 +428,32 @@ void vo_drm_release_crtc(struct vo_drm_state *drm)
         success = false;
     }
 
-    if (request && !drm_atomic_restore_old_state(request, atomic_ctx)) {
+    if (request && atomic_ctx->old_state.saved &&
+        !drm_atomic_restore_old_state(request, atomic_ctx))
+    {
         MP_WARN(drm, "Got error while restoring old state\n");
         success = false;
     }
 
     if (request) {
+        unsigned int disabled = 0;
+        for (int n = 0; n < DRM_OSD_PLANES; n++) {
+            if (!(drm->osd_plane_mask & (1U << n)))
+                continue;
+            struct drm_object *plane = drm->osd_planes[n];
+            if (drm_object_set_property(request, plane, "FB_ID", 0) >= 0 &&
+                drm_object_set_property(request, plane, "CRTC_ID", 0) >= 0)
+                disabled |= 1U << n;
+            else
+                success = false;
+        }
+
         if (drmModeAtomicCommit(drm->fd, request, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL)) {
             MP_WARN(drm, "Failed to commit ModeSetting atomic request: %s\n",
                     mp_strerror(errno));
             success = false;
+        } else {
+            drm->osd_plane_mask &= ~disabled;
         }
     }
 
@@ -989,20 +1018,34 @@ static void drm_pflip_cb(int fd, unsigned int msc, unsigned int sec,
     struct vo_drm_state *drm = data;
 
     int64_t ust = MP_TIME_S_TO_NS(sec) + MP_TIME_US_TO_NS(usec);
-    present_sync_update_values(drm->present, mp_time_ns_from_clock(CLOCK_MONOTONIC, ust), msc, 0,
-                               drm->flip_swap,
-                               drm->vrr ? VO_REFRESH_UNKNOWN : VO_REFRESH_FIXED);
+    int64_t time = mp_time_ns_from_clock(CLOCK_MONOTONIC, ust);
+    if (drm->photo_flip) {
+        // Fall back to receipt time for drivers without a usable KMS timestamp.
+        int64_t now = mp_time_ns();
+        drm->flip_time_ns = time <= now && now - time < MP_TIME_S_TO_NS(1) ? time : now;
+    } else {
+        present_sync_update_values(drm->present, time, msc, 0, drm->flip_swap,
+                                   drm->vrr ? VO_REFRESH_UNKNOWN : VO_REFRESH_FIXED);
+    }
+    drm->photo_flip = false;
+    drm->poll_flip = false;
     drm->waiting_for_flip = false;
 }
 
 static void vo_drm_poll_events(struct vo_drm_state *drm, int64_t timeout_ns,
                                bool wakeups)
 {
-    struct pollfd fds[2] = {
+    struct pollfd fds[] = {
         { .events = POLLIN, .fd = drm->vt_switcher_active ? vt_switcher_pipe[0] : -1 },
-        { .events = POLLIN, .fd = drm->wakeup_pipe[0] },
+        { .events = POLLIN, .fd = wakeups ? drm->wakeup_pipe[0] : -1 },
+        { .events = POLLIN, .fd = drm->poll_flip ? drm->fd : -1 },
     };
-    mp_poll(fds, wakeups ? 2 : 1, timeout_ns);
+    mp_poll(fds, MP_ARRAY_SIZE(fds), timeout_ns);
+    if (fds[2].revents & POLLIN) {
+        int ret = drmHandleEvent(drm->fd, &drm->ev);
+        if (ret)
+            MP_ERR(drm, "drmHandleEvent failed: %i\n", ret);
+    }
     if (fds[0].revents & POLLIN)
         vt_switcher_handle_event(&drm->vt_switcher);
     if (fds[1].revents & POLLIN)
@@ -1146,13 +1189,15 @@ void vo_drm_uninit(struct vo *vo)
     if (!drm)
         return;
 
-    restore_sdr(drm);
+    if (drm->active)
+        restore_sdr(drm);
     destroy_hdr_blob(drm);
 
     if (drm->info)
         di_info_destroy(drm->info);
 
     vo_drm_release_crtc(drm);
+    talloc_free(drm->fb_ctx);
     if (drm->vt_switcher_active)
         vt_switcher_destroy(&drm->vt_switcher);
 
@@ -1168,6 +1213,8 @@ void vo_drm_uninit(struct vo *vo)
     }
     if (drm->atomic_context)
         drm_atomic_destroy_context(drm->atomic_context);
+    for (int n = 0; n < DRM_OSD_PLANES; n++)
+        drm_object_free(drm->osd_planes[n]);
 
     for (int n = 0; n < 2; n++) {
         if (drm->wakeup_pipe[n] >= 0)

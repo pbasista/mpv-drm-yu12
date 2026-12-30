@@ -72,11 +72,13 @@ struct osd_state {
 
     struct osd_object *objs[MAX_OSD_PARTS];
 
-    bool render_subs_in_filter;
+    atomic_bool render_subs_in_filter;
     _Atomic double force_video_pts;
 
     bool want_redraw;
-    bool want_redraw_notification;
+    atomic_bool want_redraw_notification;
+    atomic_uint_fast64_t redraw_generation;
+    atomic_bool has_subs;
 
     struct m_config_cache *opts_cache;
     struct mp_osd_render_opts *opts;
@@ -86,6 +88,13 @@ struct osd_state {
 
     struct mp_draw_sub_cache *draw_cache;
 };
+
+// Caller holds the OSD lock.
+static inline void osd_notify_redraw(struct osd_state *osd)
+{
+    atomic_fetch_add_explicit(&osd->redraw_generation, 1, memory_order_relaxed);
+    atomic_store(&osd->want_redraw_notification, true);
+}
 
 // defined in osd_libass.c
 struct sub_bitmaps *osd_object_get_bitmaps(struct osd_state *osd,

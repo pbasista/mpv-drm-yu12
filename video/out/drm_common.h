@@ -36,6 +36,7 @@ enum {
     DRM_OPTS_FORMAT_XBGR2101010,
     DRM_OPTS_FORMAT_RGB565,
     DRM_OPTS_FORMAT_YUYV,
+    DRM_OPTS_FORMAT_YU12,
 };
 
 // Enum values based on include/linux/hdmi.h
@@ -82,7 +83,8 @@ struct framebuffer {
     int fd;
     uint32_t width;
     uint32_t height;
-    uint32_t stride;
+    uint32_t pitches[4];
+    uint32_t offsets[4];
     uint64_t size;
     uint32_t handle;
     uint8_t *map;
@@ -118,16 +120,24 @@ struct vt_switcher {
     void *handler_data[2];
 };
 
+enum { DRM_OSD_PLANES = 2 };
+
 struct vo_drm_state {
     drmModeConnector *connector;
     drmModeEncoder *encoder;
     drmEventContext ev;
 
     struct drm_atomic_context *atomic_context;
+    struct drm_object *osd_planes[DRM_OSD_PLANES];
+    unsigned int osd_plane_mask;
+    bool osd_plane_recheck;
+    void (*revoke_scanout)(struct vo_drm_state *drm);
+    void (*prepare_vt_acquire)(struct vo_drm_state *drm);
     struct drm_hdr hdr;
     struct drm_mode mode;
     struct drm_opts *opts;
     struct framebuffer *fb;
+    void *fb_ctx;
     struct pl_color_space colorspace;
     struct mp_log *log;
     struct mp_present *present;
@@ -146,6 +156,9 @@ struct vo_drm_state {
     bool vrr;               // VRR is enabled, the display may refresh with the page flips
     bool waiting_for_flip;
     int64_t flip_swap;      // the swap that queued the frame of the last flip
+    bool poll_flip;         // Dispatch this event in the VO's ordinary event wait.
+    bool photo_flip;        // Photo presentation, not a video timing sample.
+    int64_t flip_time_ns;
 
     char *card_path;
     int card_no;
@@ -153,6 +166,7 @@ struct vo_drm_state {
     int wakeup_pipe[2];
 
     uint32_t crtc_id;
+    uint32_t src_x, src_y; // 16.16 KMS coordinates
     uint32_t height;
     uint32_t width;
 };

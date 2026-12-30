@@ -200,6 +200,7 @@ struct vo_internal {
     bool follows;                   // the display shows presents immediately, logged when it changes
 
     struct vo_frame *current_frame; // last frame queued to the VO
+    bool current_frame_detached;
 
     int64_t wakeup_pts;             // time at which to pull frame from decoder
 
@@ -1170,6 +1171,7 @@ static bool render_frame(struct vo *vo)
         talloc_free(in->current_frame);
         in->current_frame = in->frame_queued;
         in->frame_queued = NULL;
+        in->current_frame_detached = false;
     } else if (in->paused || !in->current_frame || !in->hasframe ||
                (in->current_frame->display_synced && in->current_frame->num_vsyncs < 1) ||
                !in->current_frame->display_synced)
@@ -1638,6 +1640,49 @@ void vo_seek_reset(struct vo *vo)
     in->send_reset = true;
     wakeup_locked(vo);
     mp_mutex_unlock(&in->lock);
+}
+
+// Unlike VOCTRL_PAUSE, this observes the pause state before the next draw.
+bool vo_is_paused_frame(struct vo *vo, uint64_t frame)
+{
+    struct vo_internal *in = vo->in;
+    mp_mutex_lock(&in->lock);
+    bool paused = in->paused && !in->terminate && in->current_frame_id == frame;
+    mp_mutex_unlock(&in->lock);
+    return paused;
+}
+
+static void release_decoder_frames(void *ptr)
+{
+    struct vo *vo = ptr;
+    if (!vo->driver->release_decoder_frames(vo))
+        return;
+
+    struct vo_internal *in = vo->in;
+    mp_mutex_lock(&in->lock);
+    TA_FREEP(&in->frame_queued);
+    struct vo_frame *frame = in->current_frame;
+    if (frame && frame->current && !in->current_frame_detached) {
+        // V4L2 can return software-format frames backed by its capture
+        // buffers. Keep one independent image for OSD redraws, not an
+        // AVBufferRef that keeps the old decoder and pool alive.
+        struct mp_image *copy = mp_image_new_copy(frame->current);
+        MP_HANDLE_OOM(copy);
+        mp_image_unrefp(&copy->enhancement_layer);
+        for (int n = 0; n < frame->num_frames; n++)
+            mp_image_unrefp(&frame->frames[n]);
+        frame->current = frame->frames[0] = copy;
+        frame->num_frames = 1;
+        frame->num_vsyncs = 0;
+        in->current_frame_detached = true;
+    }
+    mp_mutex_unlock(&in->lock);
+}
+
+void vo_release_decoder_frames(struct vo *vo)
+{
+    if (vo->driver->release_decoder_frames)
+        mp_dispatch_run(vo->in->dispatch, release_decoder_frames, vo);
 }
 
 // Whether at least 1 frame was queued or rendered since last seek or reconfig.

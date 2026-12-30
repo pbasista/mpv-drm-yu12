@@ -28,6 +28,7 @@
 #include <libavutil/opt.h>
 #include <libavutil/intreadwrite.h>
 #include <libavutil/pixdesc.h>
+#include <libplacebo/utils/libav.h>
 
 #include "mpv_talloc.h"
 #include "common/msg.h"
@@ -148,6 +149,7 @@ struct hwdec_opts {
     char *hwdec_codecs;
     int hwdec_image_format;
     int hwdec_extra_frames;
+    bool v4l2_bcm2835_color;
     int hwdec_threads;
 };
 
@@ -166,6 +168,8 @@ const struct m_sub_options hwdec_conf = {
             {"no", INT_MAX}, {"yes", 1}), M_RANGE(1, INT_MAX),
             .flags = UPDATE_HWDEC},
         {"hwdec-threads", OPT_INT(hwdec_threads), M_RANGE(0, DBL_MAX)},
+        {"hwdec-v4l2-bcm2835-color", OPT_BOOL(v4l2_bcm2835_color),
+            .flags = UPDATE_HWDEC},
         {"vd-lavc-software-fallback", OPT_REPLACED("hwdec-software-fallback")},
         {0}
     },
@@ -207,6 +211,14 @@ typedef struct lavc_ctx {
     AVPacket *avpkt;
     bool use_hwdec;
     struct hwdec_info hwdec; // valid only if use_hwdec==true
+    bool bcm2835_h264;
+    bool bcm2835_color_probe;
+    struct {
+        enum pl_color_levels levels;
+        enum pl_color_system sys;
+        enum pl_color_primaries prim;
+        enum pl_color_transfer trc;
+    } bcm2835_color;
     bstr *attempted_hwdecs;
     int num_attempted_hwdecs;
     AVRational codec_timebase;
@@ -724,6 +736,20 @@ static void reinit(struct mp_filter *vd)
     ctx->wait_for_keyframe = ctx->use_hwdec ? HWDEC_WAIT_KEYFRAME_COUNT : 0;
 }
 
+static void read_bcm2835_color(vd_ffmpeg_ctx *ctx, const AVCodecContext *avctx)
+{
+    const struct mp_codec_params *c = ctx->codec;
+    enum pl_color_levels levels = pl_levels_from_av(avctx->color_range);
+    enum pl_color_system sys = pl_system_from_av(avctx->colorspace);
+    enum pl_color_primaries prim = pl_primaries_from_av(avctx->color_primaries);
+    enum pl_color_transfer trc = pl_transfer_from_av(avctx->color_trc);
+
+    ctx->bcm2835_color.levels = levels ? levels : c->repr.levels;
+    ctx->bcm2835_color.sys = sys ? sys : c->repr.sys;
+    ctx->bcm2835_color.prim = prim ? prim : c->color.primaries;
+    ctx->bcm2835_color.trc = trc ? trc : c->color.transfer;
+}
+
 static void init_avctx(struct mp_filter *vd)
 {
     vd_ffmpeg_ctx *ctx = vd->priv;
@@ -868,6 +894,16 @@ static void init_avctx(struct mp_filter *vd)
     if (mp_set_avctx_codec_headers(avctx, c) < 0) {
         MP_ERR(vd, "Could not set codec parameters.\n");
         goto error;
+    }
+
+    ctx->bcm2835_h264 = ctx->use_hwdec && ctx->hwdec_opts->v4l2_bcm2835_color &&
+        strcmp(lavc_codec->name, "h264_v4l2m2m") == 0;
+    ctx->bcm2835_color_probe = false;
+    if (ctx->bcm2835_h264) {
+        read_bcm2835_color(ctx, avctx);
+        ctx->bcm2835_color_probe =
+            ctx->bcm2835_color.levels == PL_COLOR_LEVELS_UNKNOWN ||
+            ctx->bcm2835_color.sys == PL_COLOR_SYSTEM_UNKNOWN;
     }
 
 #ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
@@ -1220,6 +1256,45 @@ static void handle_err(struct mp_filter *vd)
     }
 }
 
+static void probe_bcm2835_color(struct mp_filter *vd, const AVPacket *pkt)
+{
+    vd_ffmpeg_ctx *ctx = vd->priv;
+    ctx->bcm2835_color_probe = false;
+
+    // MOV can skip stream-info probing and carry range/matrix only in the
+    // H.264 VUI. Read it with FFmpeg's native decoder using the same keyframe
+    // already submitted to V4L2, never a second read of the stream.
+    const AVCodec *decoder = avcodec_find_decoder_by_name("h264");
+    if (!decoder)
+        return;
+
+    AVCodecContext *probe = avcodec_alloc_context3(decoder);
+    if (!probe)
+        return;
+
+    if (mp_set_avctx_codec_headers(probe, ctx->codec) >= 0) {
+        probe->thread_count = 1;
+        probe->max_pixels = ctx->avctx->max_pixels;
+        probe->skip_frame = AVDISCARD_NONKEY;
+        probe->skip_loop_filter = AVDISCARD_ALL;
+        probe->flags2 |= AV_CODEC_FLAG2_FAST;
+        if (avcodec_open2(probe, decoder, NULL) >= 0 &&
+            avcodec_send_packet(probe, pkt) >= 0)
+        {
+            int ret = avcodec_receive_frame(probe, ctx->pic);
+            av_frame_unref(ctx->pic);
+            // VUI is available even when frame reordering delays output.
+            if (ret >= 0 || ret == AVERROR(EAGAIN)) {
+                read_bcm2835_color(ctx, probe);
+                MP_VERBOSE(vd, "Broadcom H.264 probe: range=%s matrix=%s\n",
+                           m_opt_choice_str(pl_csp_levels_names, ctx->bcm2835_color.levels),
+                           m_opt_choice_str(pl_csp_names, ctx->bcm2835_color.sys));
+            }
+        }
+    }
+    avcodec_free_context(&probe);
+}
+
 static int send_packet(struct mp_filter *vd, struct demux_packet *pkt)
 {
     vd_ffmpeg_ctx *ctx = vd->priv;
@@ -1253,6 +1328,12 @@ static int send_packet(struct mp_filter *vd, struct demux_packet *pkt)
     int ret = avcodec_send_packet(avctx, pkt ? ctx->avpkt : NULL);
     if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
         return ret;
+    if (ret >= 0 && ctx->bcm2835_color_probe && pkt && pkt->keyframe) {
+        const AVPacket *source = pkt->avpacket;
+        if (!source || source->data != pkt->buffer || source->size != pkt->len)
+            source = ctx->avpkt;
+        probe_bcm2835_color(vd, source);
+    }
 
     if (ctx->hw_probing && ctx->num_sent_packets < 32 &&
         ctx->hwdec_opts->software_fallback <= 32)
@@ -1276,6 +1357,24 @@ static void send_queued_packet(struct mp_filter *vd)
         talloc_free(ctx->requeue_packets[0]);
         MP_TARRAY_REMOVE_AT(ctx->requeue_packets, ctx->num_requeue_packets, 0);
     }
+}
+
+static void fix_bcm2835_h264_color(vd_ffmpeg_ctx *ctx, struct mp_image *img)
+{
+    if ((img->fmt.flags & MP_IMGFLAG_COLOR_MASK) != MP_IMGFLAG_COLOR_YUV)
+        return;
+
+    // bcm2835-codec synthesizes YUV range, matrix, primaries and transfer
+    // from firmware defaults. Prefer declared metadata, never a guessed value.
+    if (ctx->bcm2835_color.levels != PL_COLOR_LEVELS_UNKNOWN)
+        img->params.repr.levels = ctx->bcm2835_color.levels;
+    if (ctx->bcm2835_color.sys != PL_COLOR_SYSTEM_UNKNOWN &&
+        ctx->bcm2835_color.sys != PL_COLOR_SYSTEM_RGB)
+        img->params.repr.sys = ctx->bcm2835_color.sys;
+    if (ctx->bcm2835_color.prim != PL_COLOR_PRIM_UNKNOWN)
+        img->params.color.primaries = ctx->bcm2835_color.prim;
+    if (ctx->bcm2835_color.trc != PL_COLOR_TRC_UNKNOWN)
+        img->params.color.transfer = ctx->bcm2835_color.trc;
 }
 
 // Returns whether decoder is still active (!EOF state).
@@ -1328,6 +1427,9 @@ static int decode_frame(struct mp_filter *vd)
         handle_err(vd);
         return AVERROR_BUG;
     }
+
+    if (ctx->bcm2835_h264)
+        fix_bcm2835_h264_color(ctx, mpi);
 
     ctx->hwdec_fail_count = 0;
 

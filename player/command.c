@@ -5656,6 +5656,48 @@ static void cmd_overlay_remove(void *p)
         replace_overlay(mpctx, id, &(struct overlay){0});
 }
 
+static void cmd_drm_photo_load(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    struct vo *vo = cmd->mpctx->video_out;
+    struct voctrl_drm_photo photo = {
+        .path = cmd->args[0].v.s,
+        .atlas_w = cmd->args[1].v.i, .atlas_h = cmd->args[2].v.i,
+        .w = cmd->args[3].v.i, .h = cmd->args[4].v.i,
+        .x = cmd->args[5].v.i, .y = cmd->args[6].v.i,
+    };
+    cmd->success = vo && vo_control(vo, VOCTRL_DRM_PHOTO_LOAD, &photo) == VO_TRUE;
+}
+
+static void cmd_drm_photo_move(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    struct vo *vo = cmd->mpctx->video_out;
+    int xy[] = {cmd->args[0].v.i, cmd->args[1].v.i};
+    cmd->success = vo && vo_control(vo, VOCTRL_DRM_PHOTO_MOVE, xy) == VO_TRUE;
+}
+
+static void cmd_drm_photo_pan(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    struct vo *vo = cmd->mpctx->video_out;
+    struct voctrl_drm_photo_pan pan = {
+        .elapsed_ms = cmd->args[0].v.i64,
+        .interval_ms = cmd->args[1].v.i64,
+        .reverse = cmd->args[2].v.i,
+        .held = cmd->args[3].v.i,
+    };
+    cmd->success = vo && vo_control(vo, VOCTRL_DRM_PHOTO_PAN, &pan) == VO_TRUE;
+}
+
+static void cmd_drm_photo_clear(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    struct vo *vo = cmd->mpctx->video_out;
+    if (vo)
+        vo_control(vo, VOCTRL_DRM_PHOTO_CLEAR, NULL);
+}
+
 static void overlay_uninit(struct MPContext *mpctx)
 {
     struct command_ctx *cmd = mpctx->command_ctx;
@@ -8109,6 +8151,15 @@ const struct mp_cmd_def mp_cmds[] = {
                                         {"transfer", OPT_CHOICE_C(v.i, pl_csp_trc_names),
                                             OPTDEF_INT(PL_COLOR_TRC_UNKNOWN)}, }},
     { "overlay-remove", cmd_overlay_remove, { {"id", OPT_INT(v.i)} } },
+
+    { "drm-photo-load", cmd_drm_photo_load,
+      { {"path", OPT_STRING(v.s)}, {"atlas_w", OPT_INT(v.i)}, {"atlas_h", OPT_INT(v.i)},
+        {"w", OPT_INT(v.i)}, {"h", OPT_INT(v.i)}, {"x", OPT_INT(v.i)}, {"y", OPT_INT(v.i)} } },
+    { "drm-photo-move", cmd_drm_photo_move, { {"x", OPT_INT(v.i)}, {"y", OPT_INT(v.i)} } },
+    { "drm-photo-clear", cmd_drm_photo_clear },
+    { "drm-photo-pan", cmd_drm_photo_pan,
+      { {"elapsed_ms", OPT_INT64(v.i64)}, {"interval_ms", OPT_INT64(v.i64)},
+        {"reverse", OPT_INT(v.i)}, {"held", OPT_INT(v.i)} } },
 
     { "osd-overlay", cmd_osd_overlay,
         {

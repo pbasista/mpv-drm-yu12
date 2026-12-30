@@ -257,6 +257,18 @@ static bool pack_rgba(struct mp_sub_packer *p, struct sub_bitmaps *res)
     return true;
 }
 
+bool mp_sub_packer_get_cached_ass(struct mp_sub_packer *p, int preferred_osd_format,
+                                  struct sub_bitmaps *out)
+{
+    int format = preferred_osd_format == SUBBITMAP_BGRA ? SUBBITMAP_BGRA
+                                                        : SUBBITMAP_LIBASS;
+    if (!p || !p->cached_subs_valid || p->cached_subs.format != format)
+        return false;
+
+    *out = p->cached_subs;
+    return true;
+}
+
 // Pack the contents of image_lists[0] to image_lists[num_image_lists-1] into
 // a single image, and make *out point to it. *out is completely overwritten.
 // If libass reported any change, image_lists_changed must be set (it then
@@ -269,12 +281,8 @@ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
     int format = preferred_osd_format == SUBBITMAP_BGRA ? SUBBITMAP_BGRA
                                                         : SUBBITMAP_LIBASS;
 
-    if (p->cached_subs_valid && !image_lists_changed &&
-        p->cached_subs.format == format)
-    {
-        *out = p->cached_subs;
+    if (!image_lists_changed && mp_sub_packer_get_cached_ass(p, format, out))
         return;
-    }
 
     *out = (struct sub_bitmaps){.change_id = 1};
     p->cached_subs_valid = false;

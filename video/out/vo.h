@@ -134,6 +134,22 @@ enum mp_voctrl {
     // Clipboard
     VOCTRL_GET_CLIPBOARD,               // struct voctrl_clipboard*
     VOCTRL_SET_CLIPBOARD,
+
+    VOCTRL_DRM_PHOTO_LOAD,            // struct voctrl_drm_photo*
+    VOCTRL_DRM_PHOTO_MOVE,            // int[2] (x/y)
+    VOCTRL_DRM_PHOTO_CLEAR,
+    VOCTRL_DRM_PHOTO_PAN,             // struct voctrl_drm_photo_pan*
+};
+
+struct voctrl_drm_photo {
+    const char *path;
+    int atlas_w, atlas_h;
+    int w, h, x, y;
+};
+
+struct voctrl_drm_photo_pan {
+    int64_t elapsed_ms, interval_ms;
+    int reverse, held;
 };
 
 // Helper to expose what kind of content is currently playing to the VO.
@@ -453,6 +469,11 @@ struct vo_driver {
     void (*wakeup)(struct vo *vo);
     void (*wait_events)(struct vo *vo, int64_t until_time_ns);
 
+    // Drop queued decoder references without changing the displayed frame.
+    // Return true for a software VO which can redraw from a copy of the
+    // latest input instead of retaining the decoder's buffers.
+    bool (*release_decoder_frames)(struct vo *vo);
+
     /*
      * Closes driver. Should restore the original state of the system.
      */
@@ -557,8 +578,10 @@ bool vo_has_frame(struct vo *vo);
 void vo_redraw(struct vo *vo);
 bool vo_want_redraw(struct vo *vo);
 void vo_seek_reset(struct vo *vo);
+void vo_release_decoder_frames(struct vo *vo);
 void vo_destroy(struct vo *vo);
 void vo_set_paused(struct vo *vo, bool paused);
+bool vo_is_paused_frame(struct vo *vo, uint64_t frame);
 int64_t vo_get_drop_count(struct vo *vo);
 void vo_increment_drop_count(struct vo *vo, int64_t n);
 int64_t vo_get_delayed_count(struct vo *vo);

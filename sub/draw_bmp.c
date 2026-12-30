@@ -322,18 +322,30 @@ static void draw_ass_rgba(uint8_t *dst, ptrdiff_t dst_stride,
     }
 }
 
-static void render_ass(struct mp_draw_sub_cache *p, struct sub_bitmaps *sb)
+static struct mp_rect bitmap_rect(const struct sub_bitmap *s)
+{
+    return (struct mp_rect){s->x, s->y, s->x + s->dw, s->y + s->dh};
+}
+
+static void render_ass(struct mp_draw_sub_cache *p, struct sub_bitmaps *sb,
+                       const struct mp_rect *clip)
 {
     mp_assert(sb->format == SUBBITMAP_LIBASS);
 
     for (int i = 0; i < sb->num_parts; i++) {
         struct sub_bitmap *s = &sb->parts[i];
+        struct mp_rect r = bitmap_rect(s);
+        if (clip && !mp_rect_intersection(&r, clip))
+            continue;
 
-        draw_ass_rgba(mp_image_pixel_ptr(p->rgba_overlay, 0, s->x, s->y),
-                      p->rgba_overlay->stride[0], s->bitmap, s->stride,
-                      s->w, s->h, s->libass.color);
+        uint8_t *src = s->bitmap;
+        src += (ptrdiff_t)(r.y0 - s->y) * s->stride + r.x0 - s->x;
+        draw_ass_rgba(mp_image_pixel_ptr(p->rgba_overlay, 0, r.x0, r.y0),
+                      p->rgba_overlay->stride[0], src, s->stride,
+                      mp_rect_w(r), mp_rect_h(r), s->libass.color);
 
-        mark_rect(p, s->x, s->y, s->x + s->w, s->y + s->h);
+        if (!clip)
+            mark_rect(p, r.x0, r.y0, r.x1, r.y1);
     }
 }
 
@@ -366,7 +378,7 @@ static void draw_rgba(uint8_t *dst, ptrdiff_t dst_stride,
 }
 
 static bool render_rgba(struct mp_draw_sub_cache *p, struct part *part,
-                        struct sub_bitmaps *sb)
+                        struct sub_bitmaps *sb, const struct mp_rect *clip)
 {
     mp_assert(sb->format == SUBBITMAP_BGRA);
 
@@ -398,6 +410,10 @@ static bool render_rgba(struct mp_draw_sub_cache *p, struct part *part,
         int dw = x1 - x0;
         int dh = y1 - y0;
         if (dw <= 0 || dh <= 0)
+            continue;
+
+        struct mp_rect out = {x0, y0, x1, y1};
+        if (clip && !mp_rect_intersection(&out, clip))
             continue;
 
         // We clip the source instead of the scaled image, because that might
@@ -450,25 +466,31 @@ static bool render_rgba(struct mp_draw_sub_cache *p, struct part *part,
             s_ptr = scaled->planes[0];
         }
 
-        draw_rgba(mp_image_pixel_ptr(p->rgba_overlay, 0, x0, y0),
-                  p->rgba_overlay->stride[0], s_ptr, s_stride, dw, dh);
+        // Scale the same source rectangle as an unclipped render, then crop
+        // the result so damage does not change the scaler's sampling grid.
+        s_ptr = (uint8_t *)s_ptr + (out.y0 - y0) * s_stride + (out.x0 - x0) * 4;
+        draw_rgba(mp_image_pixel_ptr(p->rgba_overlay, 0, out.x0, out.y0),
+                  p->rgba_overlay->stride[0], s_ptr, s_stride,
+                  mp_rect_w(out), mp_rect_h(out));
 
-        mark_rect(p, x0, y0, x1, y1);
+        if (!clip)
+            mark_rect(p, x0, y0, x1, y1);
     }
 
     return true;
 }
 
-static bool render_sb(struct mp_draw_sub_cache *p, struct sub_bitmaps *sb)
+static bool render_sb(struct mp_draw_sub_cache *p, struct sub_bitmaps *sb,
+                      const struct mp_rect *clip)
 {
     struct part *part = &p->parts[sb->render_index];
 
     switch (sb->format) {
     case SUBBITMAP_LIBASS:
-        render_ass(p, sb);
+        render_ass(p, sb, clip);
         return true;
     case SUBBITMAP_BGRA:
-        return render_rgba(p, part, sb);
+        return render_rgba(p, part, sb, clip);
     }
 
     return false;
@@ -875,7 +897,7 @@ bool mp_draw_sub_bitmaps(struct mp_draw_sub_cache *p, struct mp_image *dst,
         clear_rgba_overlay(p);
 
         for (int n = 0; n < sbs_list->num_items; n++) {
-            if (!render_sb(p, sbs_list->items[n]))
+            if (!render_sb(p, sbs_list->items[n], NULL))
                 goto done;
         }
 
@@ -918,8 +940,12 @@ struct rc_grid {
 static void init_rc_grid(struct rc_grid *gr, struct mp_draw_sub_cache *p,
                          struct mp_rect *rcs, int max_rcs)
 {
-    *gr = (struct rc_grid){ .w = max_rcs ? 1 : 0, .h = max_rcs ? 1 : 0,
-                            .rcs = rcs, .r_w = p->s_w * SLICE_W, .r_h = p->h, };
+    *gr = (struct rc_grid){0};
+    if (!max_rcs)
+        return;
+
+    *gr = (struct rc_grid){ .w = 1, .h = 1, .rcs = rcs,
+                            .r_w = p->s_w * SLICE_W, .r_h = p->h, };
 
     // Dumb iteration to figure out max. size because I'm stupid.
     bool more = true;
@@ -960,6 +986,9 @@ static void init_rc_grid(struct rc_grid *gr, struct mp_draw_sub_cache *p,
 // Extend given grid with contents of p->slices.
 static void mark_rcs(struct mp_draw_sub_cache *p, struct rc_grid *gr)
 {
+    if (!gr->w)
+        return;
+
     for (int y = 0; y < p->h; y++) {
         struct slice *line = &p->slices[y * p->s_w];
         struct mp_rect *rcs = &gr->rcs[y / gr->r_h * gr->w];
@@ -1019,7 +1048,7 @@ struct mp_image *mp_draw_sub_overlay(struct mp_draw_sub_cache *p,
         clear_rgba_overlay(p);
 
         for (int n = 0; n < sbs_list->num_items; n++) {
-            if (!render_sb(p, sbs_list->items[n])) {
+            if (!render_sb(p, sbs_list->items[n], NULL)) {
                 p->change_id = 0;
                 return NULL;
             }
@@ -1033,6 +1062,204 @@ struct mp_image *mp_draw_sub_overlay(struct mp_draw_sub_cache *p,
     *num_act_rcs = return_rcs(&gr_act);
     *num_mod_rcs = return_rcs(&gr_mod);
 
+    return &p->res_overlay;
+}
+
+struct overlay_damage {
+    struct mp_rect canvas, *rects;
+    int count, capacity;
+};
+
+static void add_damage(struct overlay_damage *d, struct mp_rect r)
+{
+    if (!mp_rect_intersection(&r, &d->canvas))
+        return;
+
+    for (int i = 0; i < d->count;) {
+        struct mp_rect overlap = r;
+        if (mp_rect_intersection(&overlap, &d->rects[i])) {
+            mp_rect_union(&r, &d->rects[i]);
+            d->rects[i] = d->rects[--d->count];
+            i = 0;
+        } else {
+            i++;
+        }
+    }
+
+    if (d->count == d->capacity) {
+        for (int i = 0; i < d->count; i++)
+            mp_rect_union(&r, &d->rects[i]);
+        d->count = 0;
+    }
+    d->rects[d->count++] = r;
+}
+
+static bool same_ass_rect(const struct sub_bitmap *a, const struct sub_bitmap *b)
+{
+    return a->x == b->x && a->y == b->y && a->w == b->w && a->h == b->h;
+}
+
+static void diff_ass_masks(struct overlay_damage *d, const struct sub_bitmap *a,
+                           const struct sub_bitmap *b)
+{
+    struct mp_rect r = bitmap_rect(a);
+    if (a->libass.color == b->libass.color) {
+        if (a->bitmap == b->bitmap && a->stride == b->stride)
+            return;
+
+        // Compare only the live A8 mask, never the atlas gaps or BGRA canvas.
+        int first = a->h, end = 0;
+        for (int y = 0; y < a->h; y++) {
+            const uint8_t *ap = (uint8_t *)a->bitmap + (ptrdiff_t)y * a->stride;
+            const uint8_t *bp = (uint8_t *)b->bitmap + (ptrdiff_t)y * b->stride;
+            if (memcmp(ap, bp, a->w)) {
+                first = MPMIN(first, y);
+                end = y + 1;
+            }
+        }
+        if (!end)
+            return;
+        r.y0 = a->y + first;
+        r.y1 = a->y + end;
+    }
+    add_damage(d, r);
+}
+
+static void diff_ass_item(struct overlay_damage *d, const struct sub_bitmaps *a,
+                          const struct sub_bitmaps *b)
+{
+    int i = 0, j = 0;
+    while (i < a->num_parts && j < b->num_parts) {
+        const struct sub_bitmap *ap = &a->parts[i], *bp = &b->parts[j];
+        if (same_ass_rect(ap, bp)) {
+            diff_ass_masks(d, ap, bp);
+            i++;
+            j++;
+            continue;
+        }
+
+        // A glyph or path can add/remove several masks. Recover a matching
+        // sequence without searching every pair, preserving compositing order.
+        enum { LOOKAHEAD = 8 };
+        int da = 1, db = 1;
+        while (da <= LOOKAHEAD && i + da < a->num_parts &&
+               !same_ass_rect(&a->parts[i + da], bp))
+            da++;
+        while (db <= LOOKAHEAD && j + db < b->num_parts &&
+               !same_ass_rect(ap, &b->parts[j + db]))
+            db++;
+        bool skip_a = da <= LOOKAHEAD && i + da < a->num_parts;
+        bool skip_b = db <= LOOKAHEAD && j + db < b->num_parts;
+        if (skip_a && (!skip_b || da <= db)) {
+            while (da--)
+                add_damage(d, bitmap_rect(&a->parts[i++]));
+        } else if (skip_b) {
+            while (db--)
+                add_damage(d, bitmap_rect(&b->parts[j++]));
+        } else {
+            add_damage(d, bitmap_rect(&a->parts[i++]));
+            add_damage(d, bitmap_rect(&b->parts[j++]));
+        }
+    }
+    while (i < a->num_parts)
+        add_damage(d, bitmap_rect(&a->parts[i++]));
+    while (j < b->num_parts)
+        add_damage(d, bitmap_rect(&b->parts[j++]));
+}
+
+static void diff_overlay(struct overlay_damage *d, struct sub_bitmap_list *old,
+                          struct sub_bitmap_list *new)
+{
+    int i = 0, j = 0;
+    while (i < old->num_items || j < new->num_items) {
+        const struct sub_bitmaps *a = i < old->num_items ? old->items[i] : NULL;
+        const struct sub_bitmaps *b = j < new->num_items ? new->items[j] : NULL;
+        if (a && b) {
+            if (a->render_index < b->render_index)
+                b = NULL;
+            else if (a->render_index > b->render_index)
+                a = NULL;
+        }
+        i += !!a;
+        j += !!b;
+        if (a && b && a->format == b->format) {
+            if (a->change_id == b->change_id)
+                continue;
+            if (a->format == SUBBITMAP_LIBASS) {
+                diff_ass_item(d, a, b);
+                continue;
+            }
+        }
+        // BGRA may be scaled. Invalidate its destination rather than reading
+        // or scaling all of its source pixels to identify the damage.
+        if (a) {
+            for (int n = 0; n < a->num_parts; n++)
+                add_damage(d, bitmap_rect(&a->parts[n]));
+        }
+        if (b) {
+            for (int n = 0; n < b->num_parts; n++)
+                add_damage(d, bitmap_rect(&b->parts[n]));
+        }
+    }
+}
+
+struct mp_image *mp_draw_sub_overlay_delta(struct mp_draw_sub_cache *p,
+                                          struct sub_bitmap_list *old,
+                                          struct sub_bitmap_list *list,
+                                          struct mp_rect *act_rcs, int max_act_rcs,
+                                          int *num_act_rcs, struct mp_rect *mod_rcs,
+                                          int max_mod_rcs, int *num_mod_rcs)
+{
+    struct mp_rect canvas = {0, 0, list->w, list->h};
+    if (!old || old->w != list->w || old->h != list->h ||
+        p->change_id != old->change_id)
+    {
+        struct mp_image *image = mp_draw_sub_overlay(p, list, act_rcs, max_act_rcs,
+                                                     num_act_rcs, NULL, 0, num_mod_rcs);
+        mod_rcs[0] = canvas;
+        *num_mod_rcs = 1;
+        return image;
+    }
+
+    struct overlay_damage d = {.canvas = canvas, .rects = mod_rcs,
+                               .capacity = max_mod_rcs};
+    if (p->change_id != list->change_id)
+        diff_overlay(&d, old, list);
+
+    for (int n = 0; n < d.count; n++) {
+        struct mp_rect r = d.rects[n];
+        uint8_t *dst = mp_image_pixel_ptr(p->rgba_overlay, 0, r.x0, r.y0);
+        memset_pic(dst, 0, mp_rect_w(r) * 4, mp_rect_h(r), p->rgba_overlay->stride[0]);
+        for (int i = 0; i < list->num_items; i++) {
+            if (!render_sb(p, list->items[i], &r)) {
+                // Coverage may be incomplete on error; discard this canvas.
+                p->change_id = 0;
+                TA_FREEP(&p->rgba_overlay);
+                return NULL;
+            }
+        }
+    }
+
+    if (p->change_id != list->change_id) {
+        for (size_t n = 0; n < (size_t)p->h * p->s_w; n++)
+            p->slices[n] = (struct slice){SLICE_W, 0};
+        p->any_osd = false;
+        for (int i = 0; i < list->num_items; i++) {
+            const struct sub_bitmaps *item = list->items[i];
+            for (int n = 0; n < item->num_parts; n++) {
+                struct mp_rect r = bitmap_rect(&item->parts[n]);
+                if (mp_rect_intersection(&r, &canvas))
+                    mark_rect(p, r.x0, r.y0, r.x1, r.y1);
+            }
+        }
+        p->change_id = list->change_id;
+    }
+
+    struct rc_grid gr_act;
+    init_rc_grid(&gr_act, p, act_rcs, max_act_rcs);
+    mark_rcs(p, &gr_act);
+    *num_act_rcs = return_rcs(&gr_act);
+    *num_mod_rcs = d.count;
     return &p->res_overlay;
 }
 

@@ -30,6 +30,8 @@
 struct sub_bitmaps;
 struct mp_sub_packer;
 struct mp_sub_packer *mp_sub_packer_alloc(void *ta_parent);
+bool mp_sub_packer_get_cached_ass(struct mp_sub_packer *p, int preferred_osd_format,
+                                  struct sub_bitmaps *out);
 void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
                             int num_image_lists, bool changed, bool video_color_space,
                             int preferred_osd_format, struct sub_bitmaps *out);

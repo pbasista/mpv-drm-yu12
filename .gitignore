@@ -1,3 +1,7 @@
+/pkg/
+/src/
+/*.pkg.tar.*
+/*.src.tar.*
 /subprojects/*
 !/subprojects/packagefiles
 !/subprojects/*.wrap

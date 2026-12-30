@@ -202,6 +202,9 @@ void osd_changed(struct osd_state *osd);
 void osd_free(struct osd_state *osd);
 
 bool osd_query_and_reset_want_redraw(struct osd_state *osd);
+// Lock-free UI invalidation for renderers that don't draw subtitles
+// asynchronously. Returns false if a subtitle decoder is selected.
+bool osd_get_ui_generation(struct osd_state *osd, uint64_t *generation);
 
 void osd_set_text(struct osd_state *osd, const char *text);
 void osd_set_sub(struct osd_state *osd, int index, struct dec_sub *dec_sub);

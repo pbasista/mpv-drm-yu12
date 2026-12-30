@@ -6,8 +6,6 @@ on:
       - master
       - ci
       - 'release/**'
-    tags:
-      - 'v0.*'
     paths-ignore:
       - 'DOCS/**'
       - 'TOOLS/lua/**'

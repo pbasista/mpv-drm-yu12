@@ -163,6 +163,7 @@ static void vo_chain_uninit(struct vo_chain *vo_c)
 void uninit_video_chain(struct MPContext *mpctx)
 {
     if (mpctx->vo_chain) {
+        vo_release_decoder_frames(mpctx->vo_chain->vo);
         reset_video_state(mpctx);
         vo_chain_uninit(mpctx->vo_chain);
         mpctx->vo_chain = NULL;
@@ -249,6 +250,7 @@ void uninit_video_decoder(struct MPContext *mpctx)
     struct vo_chain *vo_c = mpctx->vo_chain;
     struct track *track = vo_c->track;
     mp_assert(track && track->dec);
+    vo_release_decoder_frames(vo_c->vo);
     talloc_free(track->dec->f);
     track->dec = NULL;
     vo_c->dec_src = NULL;

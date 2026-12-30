@@ -33,6 +33,7 @@ struct mp_sws_context {
     // mp_sws_scale() will handle the changes transparently.
     int flags;
     bool allow_zimg; // use zimg if available (ignores filters and all)
+    bool use_dst_csp; // output must use its own matrix, e.g. for KMS YUV
     bool force_reload;
     // These are also implicitly set by mp_sws_scale(), and thus optional.
     // Setting them before that call makes sense when using mp_sws_reinit().

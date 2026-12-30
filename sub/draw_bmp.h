@@ -31,14 +31,14 @@ char *mp_draw_sub_get_dbg_info(struct mp_draw_sub_cache *c);
 // premultiplied alpha, and the size specified by sbs_list.w/h.
 // This can return a list of active (act_) and modified (mod_) rectangles.
 // Active rectangles are regions that contain visible OSD pixels. Modified
-// rectangles are regions that were changed since the last call. This function
-// always makes the act region a subset of the mod region. Rectangles within a
-// list never overlap with rectangles within the same list.
-// If num_mod_rcs==0 is returned, this function guarantees that the act region
-// did not change since the last call.
+// rectangles are regions that were changed since the last call and cover the
+// active region when it changes. Rectangles within a list never overlap.
+// If max_mod_rcs > 0 and num_mod_rcs==0 is returned, the active region did
+// not change since the last call.
 // If the user-provided lists are too small (max_*_rcs too small), multiple
 // rectangles are merged until they fit in the list.
-// You can pass max_act_rcs=0, which implies you render the whole overlay.
+// Pass max_act_rcs=0 to skip active rectangles (e.g. to draw the whole
+// overlay), or max_mod_rcs=0 if you do not need to track changes.
 //  cache: allocated instance; keeps track of changed regions
 //  sbs_list: source sub-bitmaps
 //  act_rcs: caller allocated list of non-transparent rectangles
@@ -55,6 +55,16 @@ struct mp_image *mp_draw_sub_overlay(struct mp_draw_sub_cache *cache,
                                      struct mp_rect *mod_rcs,
                                      int max_mod_rcs,
                                      int *num_mod_rcs);
+
+// Overlay variant for a cache used solely with retained immutable input
+// snapshots. `previous` is the input from the last successful call (or NULL).
+// At least one modified rectangle must be available.
+struct mp_image *mp_draw_sub_overlay_delta(struct mp_draw_sub_cache *cache,
+                                          struct sub_bitmap_list *previous,
+                                          struct sub_bitmap_list *list,
+                                          struct mp_rect *act_rcs, int max_act_rcs,
+                                          int *num_act_rcs, struct mp_rect *mod_rcs,
+                                          int max_mod_rcs, int *num_mod_rcs);
 
 extern const bool mp_draw_sub_formats[SUBBITMAP_COUNT];
 
